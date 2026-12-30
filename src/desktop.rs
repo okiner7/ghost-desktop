@@ -1,11 +1,12 @@
 use crate::{
     Args, Scene, Size, Weather,
-    inputs::{Atmosphere, Audio, daylight},
+    ascii::Palette,
+    inputs::{Atmosphere, Audio, Levels, daylight},
     render::{Frame, Renderer},
     workspace::Workspace,
 };
 use anyhow::{Context, Result};
-use clap::ValueEnum;
+
 use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
@@ -19,6 +20,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
 };
+use xkbcommon::xkb::{self, Keysym as K};
 
 struct Output {
     proxy: wl_output::WlOutput,
@@ -36,7 +38,11 @@ struct State {
     paused: bool,
     scene: Scene,
     weather: Weather,
+    palette: Palette,
+    magnification: Option<u8>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keymap: Option<xkb::Keymap>,
+    custom: bool,
 }
 
 impl State {
@@ -73,7 +79,11 @@ pub fn run(args: &Args, custom: Option<&str>) -> Result<()> {
         paused: false,
         scene: args.scene,
         weather: args.weather,
+        palette: args.palette,
+        magnification: args.scale,
         keyboard: None,
+        keymap: None,
+        custom: custom.is_some(),
     };
     for g in globals.contents().clone_list() {
         if g.interface == "wl_output" {
@@ -145,7 +155,7 @@ pub fn run(args: &Args, custom: Option<&str>) -> Result<()> {
     let mut size = state.pixels()?;
     surface.set_buffer_scale(state.scale);
     let mut renderer = Renderer::wayland(&conn, &surface, size)?;
-    renderer.load(custom.unwrap_or(state.scene.source()))?;
+    renderer.load(state.scene, custom)?;
     let mut loaded = state.scene;
     let atmosphere = Atmosphere::new(args.weather, args.location);
     let audio = args.audio.then(Audio::start).transpose()?;
@@ -188,28 +198,46 @@ pub fn run(args: &Args, custom: Option<&str>) -> Result<()> {
         }
         let scene_changed = loaded != state.scene && custom.is_none();
         if scene_changed {
-            renderer.load(state.scene.source())?;
+            renderer.load(state.scene, None)?;
             loaded = state.scene;
         }
         if args.location.is_some() {
             state.weather = atmosphere.get();
         }
         if let Some(top) = &title
-            && (count == 0 || frame.weather != state.weather || scene_changed)
+            && (count == 0
+                || frame.weather != state.weather
+                || scene_changed
+                || frame.palette != state.palette
+                || frame.scale != state.magnification)
         {
             let label = if custom.is_some() {
                 "Custom".to_owned()
             } else {
                 format!("{:?}", state.scene)
             };
-            top.set_title(format!("Ghost Desktop · {label} · {:?}", state.weather));
+            let style = if custom.is_none() && state.scene.shader().is_none() {
+                format!(" · ASCII · {:?}", state.palette)
+            } else {
+                String::new()
+            };
+            top.set_title(format!(
+                "Ghost Desktop · {label}{style} · {:?}",
+                state.weather
+            ));
         }
         frame.time += delta;
         frame.daylight = daylight(args.hour);
         frame.pan += (ws.pan - frame.pan) * (1.0 - (-5.0 * delta).exp());
         frame.weather = state.weather;
-        frame.sound = audio.as_ref().map(Audio::levels).unwrap_or_default();
-        renderer.draw(size, &frame);
+        frame.sound = if args.demo {
+            Levels::demo(frame.time)
+        } else {
+            audio.as_ref().map(Audio::levels).unwrap_or_default()
+        };
+        frame.palette = state.palette;
+        frame.scale = state.magnification;
+        renderer.draw(size, &frame)?;
         // Only draw another frame when the compositor requests one. Occluded
         // surfaces can sleep indefinitely without submitting GPU work.
         state.ready = false;
@@ -371,6 +399,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 && keyboard.version() >= 3
             {
                 keyboard.release();
+                s.keymap = None;
             }
         }
     }
@@ -384,20 +413,54 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key {
-            key,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } = event
-        {
-            // Physical evdev positions work with both Cyrillic and Latin layouts.
-            match key {
-                1 | 16 => s.quit = true,
-                2..=7 => s.scene = Scene::value_variants()[(key - 2) as usize],
-                17 => s.weather = s.weather.next(),
-                57 => s.paused = !s.paused,
-                _ => {}
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                s.keymap = crate::keys::read_map(fd, size);
             }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                if let Some(key) = s
+                    .keymap
+                    .as_ref()
+                    .and_then(|map| crate::keys::symbol(map, key))
+                {
+                    s.handle_key(key);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl State {
+    fn handle_key(&mut self, key: K) {
+        let ascii = !self.custom && self.scene.shader().is_none();
+        match key {
+            K::Escape | K::q | K::Q => self.quit = true,
+            K::_1 | K::_2 | K::_3 | K::_4 if !self.custom => {
+                self.scene = self.scene.bank()[(key.raw() - K::_1.raw()) as usize]
+            }
+            K::Tab if !self.custom => self.scene = self.scene.switch_bank(),
+            K::p | K::P if ascii => self.palette = self.palette.next(),
+            K::minus | K::equal | K::plus | K::KP_Add | K::KP_Subtract if ascii => {
+                let auto = crate::ascii::auto_scale(self.size.1.saturating_mul(self.scale));
+                let current = self.magnification.unwrap_or(auto);
+                self.magnification = Some(if matches!(key, K::minus | K::KP_Subtract) {
+                    current.saturating_sub(1).max(1)
+                } else {
+                    (current + 1).min(6)
+                });
+            }
+            K::w | K::W => self.weather = self.weather.next(),
+            K::space => self.paused = !self.paused,
+            _ => {}
         }
     }
 }

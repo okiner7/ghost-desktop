@@ -1,6 +1,10 @@
 //! A single EGL context, owned by the render thread. A pbuffer uses exactly
 //! the same shader and uniforms as the compositor-backed surface.
-use crate::{Size, Weather};
+use crate::{
+    Scene, Size, Weather,
+    ascii::{Grid, Palette, font},
+    inputs::Levels,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use glow::{HasContext, UniformLocation};
 use khronos_egl::{self as egl, API};
@@ -20,7 +24,9 @@ void main() {
 pub struct Frame {
     pub time: f32,
     pub daylight: f32,
-    pub sound: [f32; 2],
+    pub sound: Levels,
+    pub palette: Palette,
+    pub scale: Option<u8>,
     pub pan: f32,
     pub weather: Weather,
 }
@@ -33,6 +39,106 @@ struct Program {
     daylight: Option<UniformLocation>,
     pan: Option<UniformLocation>,
     weather: Option<UniformLocation>,
+    scale: Option<UniformLocation>,
+}
+
+struct Textures {
+    grid: Grid,
+    cells: glow::Texture,
+    font: glow::Texture,
+}
+
+impl Textures {
+    fn new(gl: &glow::Context) -> Result<Self> {
+        // SAFETY: both textures are owned by the current GL context. Atlas
+        // rows contain a multiple of four bytes, as required by UNPACK_ALIGNMENT.
+        unsafe {
+            let font = gl.create_texture().map_err(|e| anyhow!(e))?;
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(font));
+            for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::NEAREST as i32);
+            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R8 as i32,
+                (font::WIDTH * font::GLYPHS) as i32,
+                font::HEIGHT as i32,
+                0,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&font::atlas())),
+            );
+            gl.active_texture(glow::TEXTURE0);
+            let cells = gl.create_texture().map_err(|e| anyhow!(e))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(cells));
+            for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::LINEAR as i32);
+            }
+            for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
+            }
+            ensure!(
+                gl.get_error() == glow::NO_ERROR,
+                "could not initialize glyph textures"
+            );
+            Ok(Self {
+                grid: Grid::default(),
+                cells,
+                font,
+            })
+        }
+    }
+
+    fn upload(
+        &mut self,
+        gl: &glow::Context,
+        scene: Scene,
+        size: Size,
+        frame: &Frame,
+    ) -> Result<()> {
+        let old = (self.grid.cols, self.grid.rows);
+        self.grid.draw(scene, size, frame);
+        let (cols, rows) = (self.grid.cols, self.grid.rows);
+        let pixels = glow::PixelUnpackData::Slice(Some(self.grid.bytes()));
+        // SAFETY: exactly four bytes per grid cell. Reallocate only when
+        // the output dimensions or the glyph magnification change.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.cells));
+            if (cols, rows) != old {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    cols as i32,
+                    rows as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    pixels,
+                );
+                ensure!(
+                    gl.get_error() == glow::NO_ERROR,
+                    "could not allocate the character grid"
+                );
+            } else {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    cols as i32,
+                    rows as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    pixels,
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct Renderer {
@@ -41,6 +147,8 @@ pub struct Renderer {
     surface: egl::Surface,
     gl: glow::Context,
     program: Option<Program>,
+    ascii: Option<Scene>,
+    textures: Option<Textures>,
     window: Option<WlEglSurface>,
     // Keep the connection alive through eglTerminate and wl_egl_window_destroy.
     _conn: Option<Connection>,
@@ -139,18 +247,32 @@ impl Renderer {
             surface,
             gl,
             program: None,
+            ascii: None,
+            textures: None,
             window,
             _conn: conn,
         })
     }
 
-    pub fn load(&mut self, scene: &str) -> Result<()> {
-        let fragment = format!(
-            "{}\n#line 1\n{}\n{}",
-            include_str!("../shaders/common.glsl"),
-            scene,
-            include_str!("../shaders/finish.glsl")
-        );
+    pub fn load(&mut self, scene: Scene, custom: Option<&str>) -> Result<()> {
+        let source = custom.or_else(|| scene.shader());
+        if source.is_none() && self.ascii.is_some() {
+            self.ascii = Some(scene);
+            return Ok(());
+        }
+        let fragment = if let Some(source) = source {
+            format!(
+                "{}\n#line 1\n{}\n{}",
+                include_str!("../shaders/common.glsl"),
+                source,
+                include_str!("../shaders/finish.glsl")
+            )
+        } else {
+            if self.textures.is_none() {
+                self.textures = Some(Textures::new(&self.gl)?);
+            }
+            include_str!("../shaders/ascii.glsl").to_owned()
+        };
         let gl = &self.gl;
         // SAFETY: shader handles belong to this current context. Only replace
         // the old program after both stages compile and the new program links.
@@ -183,6 +305,11 @@ impl Renderer {
                 gl.delete_program(old.id);
             }
             let uniform = |name| gl.get_uniform_location(id, name);
+            self.ascii = source.is_none().then_some(scene);
+            if self.ascii.is_some() {
+                gl.uniform_1_i32(uniform("cells").as_ref(), 0);
+                gl.uniform_1_i32(uniform("font").as_ref(), 1);
+            }
             self.program = Some(Program {
                 id,
                 resolution: uniform("resolution"),
@@ -191,6 +318,7 @@ impl Renderer {
                 daylight: uniform("daylight"),
                 pan: uniform("pan"),
                 weather: uniform("weather"),
+                scale: uniform("scale"),
             });
         }
         Ok(())
@@ -202,9 +330,17 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&self, size: Size, frame: &Frame) {
+    pub fn draw(&mut self, size: Size, frame: &Frame) -> Result<()> {
         let gl = &self.gl;
         let p = self.program.as_ref().expect("load a shader before drawing");
+        if let Some(scene) = self.ascii {
+            let textures = self.textures.as_mut().expect("ASCII textures initialized");
+            textures.upload(gl, scene, size, frame)?;
+            // SAFETY: the ASCII program is active and scale is its int uniform.
+            unsafe {
+                gl.uniform_1_i32(p.scale.as_ref(), textures.grid.scale as i32);
+            }
+        }
         // SAFETY: uniforms were obtained from the active program. The vertex
         // shader uses gl_VertexID only, with no external vertex buffers.
         unsafe {
@@ -212,11 +348,12 @@ impl Renderer {
             gl.uniform_2_f32(p.resolution.as_ref(), size.0 as f32, size.1 as f32);
             gl.uniform_1_f32(p.time.as_ref(), frame.time);
             gl.uniform_1_f32(p.daylight.as_ref(), frame.daylight);
-            gl.uniform_2_f32(p.sound.as_ref(), frame.sound[0], frame.sound[1]);
+            gl.uniform_2_f32(p.sound.as_ref(), frame.sound.bass, frame.sound.volume);
             gl.uniform_1_f32(p.pan.as_ref(), frame.pan);
             gl.uniform_1_i32(p.weather.as_ref(), frame.weather as i32);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
+        Ok(())
     }
 
     pub fn present(&self) -> Result<()> {
@@ -263,6 +400,13 @@ impl Drop for Renderer {
         // SAFETY: release the active program before tearing down its context.
         if let Some(p) = self.program.take() {
             unsafe { self.gl.delete_program(p.id) }
+        }
+        if let Some(tex) = self.textures.take() {
+            // SAFETY: neither glyph texture outlives the context.
+            unsafe {
+                self.gl.delete_texture(tex.cells);
+                self.gl.delete_texture(tex.font);
+            }
         }
         let _ = API.make_current(self.display, None, None, None);
         let _ = API.destroy_surface(self.display, self.surface);

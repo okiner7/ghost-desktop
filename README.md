@@ -2,33 +2,33 @@
 
 [![Check](https://github.com/okiner7/ghost-desktop/actions/workflows/check.yml/badge.svg)](https://github.com/okiner7/ghost-desktop/actions/workflows/check.yml) · [На русском](docs/ru.md)
 
-Six animated wallpapers for Wayland, drawn in real time with Rust and OpenGL ES 3. Watch rain hit a neon waterfront, follow the lights around a planet, or let the bass move a ring of stardust.
+Audio-reactive ASCII wallpapers for Wayland. Rust computes a grid of colored characters. OpenGL ES draws them using an embedded bitmap alphabet. The same grid can be printed as plain text.
 
-![Six scenes rendered with Ghost Desktop, from Midnight through Fluid](docs/scenes.webp)
-
-The demo was exported from the engine with `--stream`. Every scene lives in a [GLSL file](shaders). The binary embeds all six and runs offline by default.
+![Pulsar, Tide, Knot and Cascade rendered in Ghost Desktop](docs/scenes.webp)
 
 ## Try it on Arch Linux
 
-Use a recent stable Rust toolchain, Wayland, EGL and an OpenGL ES 3 driver. The Arch packages for a Mesa setup are `rust`, `pkgconf`, `wayland`, `libglvnd` and `mesa`.
+Use stable Rust with `pkgconf`, `wayland`, `libglvnd`, `libxkbcommon` and an OpenGL ES 3 driver such as Mesa. For audio, install `libpulse` and use PulseAudio or PipeWire with `pipewire-pulse`.
 
 ```sh
 git clone https://github.com/okiner7/ghost-desktop.git
 cd ghost-desktop
 cargo build --release --locked
-./target/release/ghost-desktop --scene midnight --weather rain
+./target/release/ghost-desktop --audio
 ```
 
-This opens an ordinary Wayland window. Use the number row to browse scenes, **W** to cycle weather, **Space** to pause and **Esc** to quit. The keys follow physical positions across keyboard layouts.
+Play something through your normal speakers or headphones. The window starts on Pulsar. Without `--audio`, scenes animate on their own. Use `--demo` for silent test pulses.
 
-| Key | Scene | Motion |
-| --- | --- | --- |
-| 1 | [Midnight](shaders/midnight.glsl) | A neon skyline reflected in rippling water |
-| 2 | [Void](shaders/void.glsl) | A rotating particle disk around a dark core |
-| 3 | [Silk](shaders/silk.glsl) | Highlights travelling across soft folds |
-| 4 | [Orbit](shaders/orbit.glsl) | Drifting clouds and lights on the night side |
-| 5 | [Sanctuary](shaders/sanctuary.glsl) | Layers of mist, pines and fireflies |
-| 6 | [Fluid](shaders/fluid.glsl) | Moving teal and rose flow fields |
+| Key | ASCII scene | Sound response | Classic scene |
+| --- | --- | --- | --- |
+| 1 | [Pulsar](src/ascii/pulsar.rs) | Bass sends a wave through the orbiting filaments | Void |
+| 2 | [Tide](src/ascii/tide.rs) | A pulse travels along the folded sheet of text | Orbit |
+| 3 | [Knot](src/ascii/knot.rs) | Bass expands a 3D trefoil and the treble lights its surface | Silk |
+| 4 | [Cascade](src/ascii/cascade.rs) | High frequencies rewrite falling glyphs | Fluid |
+
+**Tab** swaps the ASCII and classic sets. **P** cycles native, mono, amber and mint ink. Use **+ / −** to resize the glyphs, **W** for weather, **Space** to pause and **Esc** to quit. Shortcuts apply in the preview window only.
+
+Midnight and Sanctuary are available as standalone examples. Run `./target/release/ghost-desktop --shader examples/midnight.glsl` or substitute [sanctuary.glsl](examples/sanctuary.glsl).
 
 ## Use it as wallpaper
 
@@ -36,7 +36,7 @@ Background mode needs a compositor with [wlr-layer-shell](https://wayland.app/pr
 
 ```sh
 ./target/release/ghost-desktop --list-outputs
-./target/release/ghost-desktop --wallpaper --scene orbit --fps 30
+./target/release/ghost-desktop --wallpaper --scene pulsar --audio --fps 30
 ```
 
 The first advertised output is used by default. Pass `--output DP-1` with a name from the list to select another one. Run one instance per display. If a separate wallpaper service covers that output, it can hide the scene.
@@ -47,23 +47,31 @@ The renderer waits for compositor frame callbacks and limits itself to 30 FPS by
 
 ## Sound, weather and light
 
-- **Audio** · `--audio` reads the playback monitor of the default output at launch through `pactl` and `parec` (Arch package `libpulse`). PulseAudio or PipeWire with `pipewire-pulse` is required. Only bass and overall levels reach the shader. No audio files are created.
-- **Light** · Scene palettes respond to the local clock. Pin an hour with `--hour 22` for repeatable renders.
+- **Audio** · `--audio` reads the playback monitor of the default output at launch through `pactl` and `parec` (Arch package `libpulse`). PulseAudio or PipeWire with `pipewire-pulse` is required. ASCII scenes use low-frequency attacks, bass, overall level and treble. Classic shaders receive bass and overall level. No audio files are created.
+- **Light** · Classic palettes respond to the local clock. Pin an hour with `--hour 22` for repeatable renders.
 - **Weather** · Choose `--weather clear`, `rain`, `snow` or `fog`. Add `--location 52.52,13.41` for live weather at explicit coordinates. Only this option sends coordinates to [Open-Meteo](https://open-meteo.com/en/docs) via curl every 15 minutes. Manual weather is the initial fallback. Live weather takes priority over W.
 
 ## Export a still or a clip
 
-Both modes use a surfaceless EGL context and can run on Mesa without a desktop session. The stream contains uncompressed RGBA frames with a fixed time step. Choose the same size and frame rate on both sides of the pipe.
+Plain text needs no display. Each character uses a 6 × 9 pixel cell at scale 1, so a 720 × 360 frame produces 120 columns and 40 lines. The default scale adapts to output height. Set `--scale` between 1 and 6 for fixed magnification.
 
 ```sh
-./target/release/ghost-desktop --scene sanctuary --hour 6 --weather fog \
-  --snapshot forest.png --size 1920x1080 --time 2
-
-./target/release/ghost-desktop --scene silk --hour 22 --size 1280x720 \
-  --fps 30 --frames 150 --stream | \
-  ffmpeg -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 \
-  -i pipe:0 -an -c:v libx264 -pix_fmt yuv420p silk.mp4
+./target/release/ghost-desktop --text --scene knot --size 720x360 --time 2 > knot.txt
+./target/release/ghost-desktop --scene cascade --palette mint --scale 2 \
+  --snapshot cascade.png --size 1920x1080 --time 2
 ```
+
+PNG and RGBA exports use surfaceless EGL. For a music video, set `--audio-file` to a local track and feed the same track into FFmpeg. The renderer analyzes sound in 10 ms chunks. It writes only video frames to stdout. This example makes a 20-second clip at 30 FPS.
+
+```sh
+./target/release/ghost-desktop --scene tide --size 1280x720 --fps 30 \
+  --frames 600 --stream --audio-file track.wav | \
+  ffmpeg -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 \
+  -i pipe:0 -i track.wav -map 0:v -map 1:a:0 -shortest -c:a aac \
+  -c:v libx264 -pix_fmt yuv420p tide.mp4
+```
+
+Use `--time 5` to start the animation and analysis five seconds in. Put `-ss 5` before `-i track.wav` in FFmpeg to match. For a silent clip replace `--audio-file track.wav` with `--demo` and omit the second input and audio mapping.
 
 ## Write a scene
 
